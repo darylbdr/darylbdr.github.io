@@ -1,0 +1,195 @@
+---
+title: "GPT Language Model from Scratch"
+summary: "PyTorch implementation of a 13.2M-parameter decoder-only GPT Transformer from scratch featuring causal multi-head self-attention, pre-norm residual blocks, and character-level French rap lyrics generation."
+tags:
+    - PyTorch
+    - Transformers
+    - Deep Learning
+    - Attention
+    - NLP
+startDate: 2026-12-02
+endDate: 2026-12-09
+url: "https://github.com/darylbdr/AI-Sandbox/tree/main/GPT"
+cover: "./images/gpt-from-scratch/cover.png"
+ogImage: "/images/gpt-cover.png"
+---
+
+After implementing a character-level [MLP language model from scratch](/projects/mlp-from-scratch), the natural next step was to move beyond a fixed-size context window and build a **decoder-only Transformer** following the GPT architecture. The full implementation is available in this [GitHub repository](https://github.com/darylbdr/AI-Sandbox/tree/main/GPT).
+
+In this project, **the goal was to train a 13.2M-parameter GPT model from scratch in PyTorch to generate French rap lyrics** in the style of Tiakola from a corpus of collected song lyrics (`tiakola_lyrics_full.txt`).
+
+The architecture is organized into four core building blocks:
+- [Data Preparation and Character Tokenization](#data-preparation-and-character-tokenization)
+- [Scaled Dot-Product Causal Self-Attention](#scaled-dot-product-causal-self-attention)
+- [Multi-Head Attention and Transformer Blocks](#multi-head-attention-and-transformer-blocks)
+- [GPT Model, Training Loop, and Text Generation](#gpt-model-training-loop-and-text-generation)
+
+---
+
+## Data Preparation and Character Tokenization
+
+Unlike the fixed-window MLP, a Transformer processes sequences of arbitrary length up to a maximum context `block_size = 256`. In `train.py`, I built a character-level `Encoder_Decoder` over the full lyrics dataset, which produces a vocabulary of `vocab_size = 125` unique characters (letters, accented characters, punctuation, and line breaks).
+
+### 1. Encoding and Train-Validation Split
+The corpus is encoded into a 1D tensor of token indices and split chronologically into 85% training data and 15% validation data:
+
+```python
+class Encoder_Decoder:
+    def __init__(self):
+        self.dataset = open('data/tiakola_lyrics_full.txt', 'r', encoding='utf-8').read()
+        self.vocabulary = sorted(set(self.dataset))
+        self.vocab_size = len(self.vocabulary)
+        self.char_to_idx = {char: idx for idx, char in enumerate(self.vocabulary)}
+        self.idx_to_char = {idx: char for idx, char in enumerate(self.vocabulary)}
+
+    def encode_text(self, text):
+        return [self.char_to_idx[char] for char in text]
+
+    def decode_text(self, numbers):
+        return ''.join([self.idx_to_char[number] for number in numbers])
+```
+
+### 2. Sampling Sequence Batches
+For each training step, `get_batch` samples `batch_size = 64` random starting offsets and builds input chunks $x$ of length `block_size = 256` paired with target chunks $y$ shifted one character to the right:
+
+```python
+def get_batch(split: str):
+    data = train_data if split == "train" else val_data
+    ix = torch.randint(len(data) - block_size, (batch_size,))
+    x = torch.stack([data[i:i+block_size] for i in ix])
+    y = torch.stack([data[i+1:i+block_size+1] for i in ix])
+    return x, y
+```
+
+This means every single batch provides $64 \times 256 = 16,384$ next-character prediction examples in parallel, covering every context length from 1 to 256 simultaneously.
+
+---
+
+## Scaled Dot-Product Causal Self-Attention
+
+The core mechanism that replaces the static concatenation in an MLP is **Causal Self-Attention**, implemented in the `Head` class inside `GPT_model_scratch.py`.
+
+For an input sequence representation $x \in \mathbb{R}^{B \times T \times C}$ where $C = n_{\text{embd}} = 384$, each head projects $x$ into three distinct subspaces of dimension $d_k = \text{head\_size} = 64$ without bias terms:
+- **Queries ($Q$):** what information the current token is looking for.
+- **Keys ($K$):** what information each token exposes to others.
+- **Values ($V$):** the actual representation aggregated if a token receives high attention weight.
+
+### Causal Masking and Variance Scaling
+To compute token affinities without leaking future tokens, we multiply $Q$ and $K^\top$, scale by $\frac{1}{\sqrt{d_k}}$ to keep softmax gradients from saturating, and apply a lower-triangular mask `tril`:
+
+$$
+\text{Attention}(Q, K, V) = \text{softmax}\left(\frac{Q K^\top}{\sqrt{d_k}} + M_{\text{causal}}\right) V
+$$
+
+Here $M_{\text{causal}}$ sets all future positions ($j > i$) to $-\infty$ before softmax, forcing their attention weights to zero:
+
+```python
+class Head(nn.Module):
+    def __init__(self, head_size):
+        super().__init__()
+        self.keys = nn.Linear(n_embd, head_size, bias=False)
+        self.queries = nn.Linear(n_embd, head_size, bias=False)
+        self.values = nn.Linear(n_embd, head_size, bias=False)
+        self.dropout = nn.Dropout(dropout)
+        self.register_buffer('tril', torch.tril(torch.ones(block_size, block_size)))
+
+    def forward(self, x):
+        k = self.keys(x)
+        q = self.queries(x)
+        v = self.values(x)
+
+        B, T, C = x.shape
+        wei = q @ k.transpose(-2, -1) * (k.shape[-1] ** -0.5)
+        wei = wei.masked_fill(self.tril[:T, :T] == 0, float('-inf'))
+        wei = F.softmax(wei, dim=-1)
+        wei = self.dropout(wei)
+        out = wei @ v
+        return out
+```
+
+---
+
+## Multi-Head Attention and Transformer Blocks
+
+### 1. Multi-Head Attention
+A single attention head only learns one type of relationship per layer. In `MultiHeadAttention`, I run `n_head = 6` attention heads in parallel, each operating on `head_size = 384 // 6 = 64` dimensions, concatenate their outputs along the channel dimension, and apply a linear projection back into the residual stream:
+
+```python
+class MultiHeadAttention(nn.Module):
+    def __init__(self, head_size, num_heads):
+        super().__init__()
+        self.heads = nn.ModuleList([Head(head_size) for _ in range(num_heads)])
+        self.proj = nn.Linear(n_embd, n_embd)
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, x):
+        out = torch.cat([h(x) for h in self.heads], dim=-1)
+        out = self.dropout(self.proj(out))
+        return out
+```
+
+### 2. Position-Wise Feed-Forward Network
+Once tokens have exchanged information through self-attention, each token representation is processed independently by a two-layer `FeedForward` network that expands the embedding dimension by a factor of 4 (`384 -> 1536 -> 384`) with a ReLU non-linearity and dropout (`0.2`).
+
+### 3. Pre-Norm Residual Transformer Block
+In `TransformerBlock`, I follow the modern **Pre-LayerNorm** convention, applying `nn.LayerNorm` before both the self-attention sub-layer and the feed-forward sub-layer, with residual skip connections around each:
+
+```python
+class TransformerBlock(nn.Module):
+    def __init__(self, n_embd, n_head):
+        super().__init__()
+        head_size = n_embd // n_head
+        self.sa = MultiHeadAttention(head_size, n_head)
+        self.ffwd = FeedForward(n_embd)
+        self.ln1 = nn.LayerNorm(n_embd)
+        self.ln2 = nn.LayerNorm(n_embd)
+
+    def forward(self, x):
+        x = x + self.sa(self.ln1(x))
+        x = x + self.ffwd(self.ln2(x))
+        return x
+```
+
+Using residual connections keeps gradients flowing cleanly across all `n_layer = 6` stacked blocks during backpropagation.
+
+---
+
+## GPT Model, Training Loop, and Text Generation
+
+### 1. Full Model Architecture
+`GPTModel` combines learned token embeddings (`vocab_size x 384`) with learned positional embeddings (`256 x 384`), passes the summed sequence through 6 `TransformerBlock` layers, applies a final `LayerNorm`, and projects to vocabulary logits with `lm_head`. With `n_embd = 384`, `n_head = 6`, `n_layer = 6`, and `vocab_size = 125`, the network totals **13.19M trainable parameters**.
+
+### 2. Training Configuration
+In `train.py`, the model is trained for `1,500` iterations using `AdamW` at `learning_rate = 3e-4` with `torch.set_float32_matmul_precision('high')` enabled for faster matrix multiplications on GPU, and weights are saved to `gpt_tiakola.pt`.
+
+### 3. Autoregressive Sampling
+During inference, `generate()` disables dropout, crops the running context to the last `block_size` tokens, takes the logits of the final time step, converts them to probabilities via softmax, and samples the next character with `torch.multinomial`:
+
+```python
+@torch.no_grad()
+def generate(self, idx, max_new_tokens):
+    self.eval()
+    for _ in range(max_new_tokens):
+        idx_temp = idx[:, -block_size:]
+        logits, loss = self(idx_temp)
+        logits = logits[:, -1, :]
+        probs = F.softmax(logits, dim=-1)
+        idx_next = torch.multinomial(probs, num_samples=1)
+        idx = torch.cat((idx, idx_next), dim=1)
+    self.train()
+    return idx
+```
+
+Sampling from the trained checkpoint (`gpt_tikola_output.txt`) shows that the character-level model learns song structure tags (`[Refrain : Tiakola]`, `[Couplet 4 : Tiakola]`), line breaks, French syntax, and characteristic ad-libs:
+
+```text
+[Refrain : Tiakola]
+Mon irafonce-toi fait, j'paré moi c'est dans un la roue dans les la rogos
+(Pa-pa-pa-pa-pa), ils sans le mi-di (Pa-pa-pa-pa-pa-pa)
+
+[Pré-refrain : Tiakola & Smondy]
+Hold, baby, baby, baby, baby
+J'suis pas seraill, à zone tu ba dmas
+```
+
+Even with a purely character-level tokenizer and 1,500 training steps, moving from a fixed-window MLP to causal multi-head self-attention allows the model to capture long-range song formatting, rhythmic repetition, and multi-line structure.

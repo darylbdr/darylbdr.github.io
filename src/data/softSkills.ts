@@ -19,6 +19,14 @@ const softSkills: SoftSkill[] = [
     {
         name: "Time Management",
         icon: "time-fill"
+    },
+    {
+        name: "Autonomous",
+        icon: "compass-fill"
+    },
+    {
+        name: "Creative",
+        icon: "lightbulb-fill"
     }
 ];
 

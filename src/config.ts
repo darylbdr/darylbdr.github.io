@@ -20,7 +20,7 @@ export const ME = {
     profileImage: "avatar.png",
     profileFacts: [
         {
-            value: 5,
+            value: 6,
             description: "AI & ML Projects"
         },
         {
